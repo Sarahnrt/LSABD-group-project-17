@@ -1,0 +1,174 @@
+---
+title: "Part 3 – Multiple testing study (Olink-age)"
+author: "Group 17"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# 1. Data and feature filtering
+
+Analysis set: the 96 baseline samples (one per participant). Uninformative features were
+removed in the preprocessing with a criterion independent of the group labels: proteins with
+≥ 50% of samples below the limit of detection (LOD) were excluded (1472 → 1322 proteins).
+All 1322 remaining proteins are tested; limma handles the few missing values per protein.
+
+```{r data}
+library(tidyverse)
+library(limma)
+library(ggrepel)
+library(pheatmap)
+
+olink     <- readRDS("data/olink_clean.rds")
+meta_base <- olink$meta_base                                   # metadata, 96 baseline samples
+
+# Proteins to test: all 1322 proteins that passed the LOD filter (baseline samples)
+base_idx <- olink$meta$sample.daysSinceFirstVisit == 0
+mat_test <- as.matrix(olink$npx[base_idx, -1])                 # 96 x 1322, may contain NA
+stopifnot(all(olink$npx$sample_kit_id[base_idx] == meta_base$sample_kit_id))  # same sample order
+
+dim(mat_test)                                                  # expected 96 x 1322
+sum(colSums(is.na(mat_test)) > 0)                              # proteins with missing values
+
+# Batch-corrected matrix, for figures only (proteins without missing values)
+mat_base <- as.matrix(olink$npx_base[, -1])                    # 96 x 1316, no NA
+design_bio <- model.matrix(~ subject.ageGroup + subject.biologicalSex + cmv_status,
+                           data = meta_base)                   # biology to preserve
+mat_corr <- t(removeBatchEffect(t(mat_base),
+                                batch  = meta_base$olink_batch_id,
+                                design = design_bio))
+rownames(mat_corr) <- meta_base$sample_kit_id
+```
+# 2. Model, contrast and multiple testing correction
+
+Contrast of interest: older vs. young adults. Model per protein:
+NPX ~ age group + sex + CMV status + Olink batch (limma, moderated t-test).
+P-values are adjusted with the Benjamini–Hochberg procedure (FDR).
+
+```{r model}
+design_full <- model.matrix(~ subject.ageGroup + subject.biologicalSex + cmv_status + olink_batch_id,
+                            data = meta_base)
+
+fit <- lmFit(t(mat_test), design_full)                         # one linear model per protein
+fit <- eBayes(fit)                                             # moderated t-statistics
+
+res <- topTable(fit, coef = "subject.ageGroupOlder Adult", number = Inf,
+                adjust.method = "BH") %>%
+  rownames_to_column("protein") %>%
+  mutate(significant = adj.P.Val < 0.05)
+
+nrow(res)                                                      # number of proteins tested
+sum(res$significant)                                           # significant at FDR < 0.05
+table(direction = sign(res$logFC[res$significant]))            # -1 = lower, 1 = higher in older adults
+head(res, 10)                                                  # top 10 proteins
+```
+
+# 3. Distribution of p-values
+
+```{r pvalue-histogram}
+ggplot(res, aes(P.Value)) +
+  geom_histogram(breaks = seq(0, 1, 0.025), fill = "grey70", color = "white") +
+  geom_hline(yintercept = nrow(res) / 40, linetype = "dashed", color = "firebrick") +  # expected count under H0
+  theme_classic() +
+  labs(x = "Raw p-value", y = "Number of proteins",
+       title = "Distribution of p-values (older vs young adults)")
+```
+# 4. Volcano plot
+
+```{r volcano}
+ggplot(res, aes(x = logFC, y = -log10(P.Value), color = significant)) +
+  geom_point(size = 1.2, alpha = 0.7) +
+  scale_color_manual(values = c("FALSE" = "grey70", "TRUE" = "firebrick"),
+                     labels = c("Not significant", "FDR < 0.05")) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+  geom_text_repel(data = head(res, 15), aes(label = protein),
+                  size = 3, color = "black", max.overlaps = Inf) +
+  theme_classic() +
+  labs(x = "log2 fold change (older vs young adults)",
+       y = "-log10(p-value)",
+       color = NULL,
+       title = "Differential protein abundance: older vs young adults")
+```
+# 5. Boxplots of top proteins
+
+Only proteins without missing values are shown (batch-corrected values, for visualisation).
+
+```{r boxplots, fig.height = 6, fig.width = 9}
+res_plot <- res %>% filter(protein %in% colnames(mat_corr))    # proteins available in mat_corr
+
+top_up   <- res_plot %>% filter(logFC > 0) %>% head(5) %>% pull(protein)
+top_down <- res_plot %>% filter(logFC < 0) %>% head(1) %>% pull(protein)
+sel      <- c(top_up, top_down)
+
+fdr_labels <- res_plot %>%
+  filter(protein %in% sel) %>%
+  mutate(label = paste0(protein, "\nFDR = ", signif(adj.P.Val, 2))) %>%
+  select(protein, label) %>%
+  deframe()
+
+box_df <- as.data.frame(mat_corr[, sel]) %>%
+  mutate(age_group = meta_base$subject.ageGroup) %>%
+  pivot_longer(-age_group, names_to = "protein", values_to = "NPX") %>%
+  mutate(protein = factor(protein, levels = sel))
+
+ggplot(box_df, aes(x = age_group, y = NPX, fill = age_group)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.6) +
+  geom_jitter(width = 0.15, size = 0.8, alpha = 0.7) +
+  facet_wrap(~ protein, scales = "free_y", nrow = 2,
+             labeller = labeller(protein = fdr_labels)) +
+  theme_classic() +
+  theme(legend.position = "none") +
+  labs(x = NULL, y = "NPX (batch-corrected)",
+       title = "Top age-associated proteins")
+```
+
+## 5b. CGA by age group and sex
+
+```{r cga-sex}
+data.frame(NPX       = mat_corr[, "CGA"],
+           age_group = meta_base$subject.ageGroup,
+           sex       = meta_base$subject.biologicalSex) %>%
+  ggplot(aes(age_group, NPX, fill = sex)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.15), size = 0.8) +
+  theme_classic() +
+  labs(x = NULL, y = "CGA NPX (batch-corrected)", fill = "Sex")
+```
+# 6. Heatmap of the top 40 proteins
+
+```{r heatmap, fig.height = 10, fig.width = 10}
+top40    <- head(res_plot$protein, 40)
+heat_mat <- t(mat_corr[, top40])                               # proteins x samples
+
+annot <- data.frame(Age_group = meta_base$subject.ageGroup,
+                    Age       = meta_base$sample.subjectAgeAtDraw,
+                    Sex       = meta_base$subject.biologicalSex,
+                    row.names = meta_base$sample_kit_id)
+
+annot_colors <- list(Age_group = c("Young Adult" = "#F8766D", "Older Adult" = "#00BFC4"),
+                     Age       = colorRampPalette(c("white", "darkgreen"))(100))
+
+p <- pheatmap(heat_mat,
+              scale             = "row",                       # z-scores per protein
+              breaks            = seq(-3, 3, length.out = 101),
+              color             = colorRampPalette(c("navy", "white", "firebrick"))(100),
+              annotation_col    = annot,
+              annotation_colors = annot_colors,
+              show_colnames     = FALSE,
+              fontsize_row      = 7,
+              main              = "Top 40 age-associated proteins (z-scores, batch-corrected)",
+              silent            = TRUE)
+
+grid::grid.newpage()
+grid::grid.draw(p$gtable)
+
+clusters <- cutree(p$tree_col, k = 2)                          # split samples into 2 clusters
+table(cluster = clusters, age = meta_base$subject.ageGroup)
+```
+
