@@ -1,0 +1,4 @@
+model,n_significant,overlap_with_main,cor_logFC
+Main: age + sex + CMV + batch,233,233,1
+Without batch: age + sex + CMV,328,211,0.8639255735937336
+Without CMV: age + sex + batch,233,225,0.9980806148485307

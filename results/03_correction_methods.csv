@@ -1,0 +1,5 @@
+method,controls,n_significant
+None (raw p < 0.05),Nothing,379
+Benjamini-Hochberg,False discovery rate (FDR),233
+Holm,Family-wise error rate (FWER),67
+Bonferroni,Family-wise error rate (FWER),67

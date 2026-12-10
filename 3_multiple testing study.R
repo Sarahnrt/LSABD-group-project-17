@@ -172,3 +172,4 @@ pheatmap(z[, ord],
 res %>% filter(significant) %>%
   dplyr::select(protein, any_of("panel"), logFC, FC, CI.L, CI.R, P.Value, adj.P.Val) %>%
   slice_head(n = 20)
+
