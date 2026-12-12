@@ -1,0 +1,261 @@
+---
+title: "Part 2 - Does CXCL17 differ between age groups, independent of sex?"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 5)
+```
+
+## 1. Research question and hypothesis
+
+**Research question.** Does the mean plasma CXCL17 level differ between older and young adults, independent of biological sex?
+
+* **Outcome (dependent variable):** CXCL17 abundance, NPX (continuous, log2 scale).
+* **Explanatory variables:** age group (binary: Young Adult = reference, Older Adult) and biological sex (binary: Female = reference, Male).
+* **Covariate (adjustment):** Olink batch. Batch must be in every model, because batch and age group are partly confounded (see the preprocessing document).
+* **Model:** ordinary linear regression, `NPX(CXCL17) ~ age + sex + batch`.
+
+**Hypotheses.**
+
+* H0: after adjusting for sex and batch, the mean CXCL17 level is the same in older and young adults (age coefficient = 0).
+* H1: after adjusting for sex and batch, the mean CXCL17 level differs between older and young adults (age coefficient != 0).
+
+The hypothesis is multivariable: one outcome and two explanatory variables (age group and sex), with the age effect estimated *independently of sex* (and batch). "Independent of sex" has two meanings, and we check both:
+
+1. the age effect is **adjusted** for sex (a main effect of age in a model that also contains sex), and
+2. the age effect is **the same in both sexes**. We check this with an age x sex interaction as a secondary analysis (section 4).
+
+**Why this question.** Age group is the variable at the centre of our project, and CXCL17 is the protein with the strongest age difference in the multiple testing analysis (Part 3). Sex is the most obvious biological variable that could distort an age comparison, and age groups and sexes are well balanced in the baseline set. The question does not need to be clinically relevant, and the test does not need to be significant.
+
+## 2. Load data and build the analysis table
+
+```{r packages}
+library(tidyverse)
+library(ggrepel)
+
+alpha   <- 0.05
+protein <- "CXCL17"     # change this name to run the same analysis for another protein
+
+dir.create("figures", showWarnings = FALSE)
+dir.create("results", showWarnings = FALSE)
+```
+
+We use the baseline set from the preprocessing (one sample per person), as in Part 3.
+
+```{r load}
+olink     <- readRDS("data/olink_clean.rds")
+meta_base <- olink$meta_base
+npx_base  <- olink$npx_base
+
+if ("sample_kit_id" %in% names(npx_base)) {
+  stopifnot(identical(as.character(npx_base$sample_kit_id),
+                      as.character(meta_base$sample_kit_id)))
+  npx_mat <- as.matrix(dplyr::select(npx_base, -sample_kit_id))
+} else {
+  npx_mat <- as.matrix(npx_base)
+}
+rownames(npx_mat) <- meta_base$sample_kit_id
+stopifnot(protein %in% colnames(npx_mat), !anyNA(npx_mat))
+
+dat <- tibble(
+  sample = meta_base$sample_kit_id,
+  npx    = as.numeric(npx_mat[, protein]),
+  age    = relevel(factor(meta_base$subject.ageGroup), ref = "Young Adult"),
+  sex    = relevel(factor(meta_base$subject.biologicalSex), ref = "Female"),
+  batch  = droplevels(factor(meta_base$olink_batch_id)),
+  cmv    = relevel(factor(meta_base$cmv_status), ref = "Negative")
+)
+glimpse(dat)
+```
+
+## 3. Is the question testable with these data?
+
+The task asks to check this before committing to the question. We need (i) no missing values in the variables used, (ii) enough people in every combination of age group and sex, and (iii) a protein that is actually measured (not below the detection limit).
+
+```{r testable}
+colSums(is.na(dat))                 # no missing values expected
+
+dat %>% count(age, sex)             # people per age group x sex combination
+table(dat$age, dat$sex, dat$batch)  # ... and per batch
+```
+
+All four age x sex combinations contain at least 20 people. Batch 20212223 has only five samples, so its coefficient will be imprecise.
+
+CXCL17 passed the LOD filter in the preprocessing. We can double check this with the annotation file:
+
+```{r lod-check}
+if (file.exists("data/protein_annotation.csv")) {
+  read_csv("data/protein_annotation.csv", show_col_types = FALSE) %>%
+    filter(protein == !!protein) %>%
+    dplyr::select(protein, panel, pct_below_lod, pct_missing)
+}
+```
+
+Descriptive statistics and the distribution of the outcome:
+
+```{r descriptives}
+dat %>%
+  group_by(age, sex) %>%
+  summarise(n = n(), mean = mean(npx), sd = sd(npx), .groups = "drop")
+
+ggplot(dat, aes(npx)) +
+  geom_histogram(bins = 20, fill = "grey60", colour = "white") +
+  labs(x = paste(protein, "(NPX, log2)"), y = "Number of people") +
+  theme_classic(base_size = 12)
+```
+
+NPX is already on a log2 scale, so no further transformation is needed. The assumptions of linear regression are checked after fitting (section 5).
+
+## 4. Fit the model and test the hypothesis
+
+First the crude comparison (age group only), then the model adjusted for sex and batch:
+
+```{r model}
+fit_crude <- lm(npx ~ age, data = dat)                 # age group only
+fit_adj   <- lm(npx ~ age + sex + batch, data = dat)   # main model
+
+summary(fit_adj)
+confint(fit_adj)
+```
+
+How to read the coefficients (reference: Young Adult, Female, first batch):
+
+* `ageOlder Adult`: difference in mean CXCL17 between older and young adults, **at equal sex and batch**, in log2 NPX. This is the coefficient the hypothesis is about. The fold change is 2 to the power of this value.
+* `sexMale`: difference between men and women at equal age group and batch.
+* `batch...`: difference of each batch from the first batch.
+
+**Test of H0 (age coefficient = 0).** The t-test of the coefficient and the equivalent F-test of the age term:
+
+```{r age-test}
+a_name <- "ageOlder Adult"
+
+b_age  <- unname(coef(fit_adj)[a_name])
+ci_age <- confint(fit_adj)[a_name, ]
+p_age  <- summary(fit_adj)$coefficients[a_name, "Pr(>|t|)"]
+
+drop1(fit_adj, scope = ~ age, test = "F")      # F-test of the age term
+
+# share of the remaining variation explained by age (partial R-squared)
+ss <- drop1(fit_adj, scope = ~ age)
+partial_r2 <- ss$`Sum of Sq`[2] / (ss$`Sum of Sq`[2] + ss$RSS[1])
+
+c(estimate = b_age, lower = ci_age[1], upper = ci_age[2],
+  fold_change = 2^b_age, p = p_age, partial_R2 = partial_r2)
+```
+
+**Crude versus adjusted.** Comparing the age effect before and after adjustment shows how much sex and batch change the result:
+
+```{r crude-vs-adj}
+cmp <- tibble(
+  model    = c("Crude (age only)", "Adjusted (age + sex + batch)"),
+  estimate = c(coef(fit_crude)[a_name], coef(fit_adj)[a_name]),
+  lower    = c(confint(fit_crude)[a_name, 1], confint(fit_adj)[a_name, 1]),
+  upper    = c(confint(fit_crude)[a_name, 2], confint(fit_adj)[a_name, 2])
+) %>% mutate(fold_change = 2^estimate)
+cmp
+write_csv(cmp, "results/02_age_effect_crude_vs_adjusted.csv")
+```
+
+**Is the age effect the same in both sexes?** This is the second meaning of "independent of sex". We add an age x sex interaction and test it:
+
+```{r interaction}
+fit_int <- lm(npx ~ age * sex + batch, data = dat)
+anova(fit_adj, fit_int)
+
+p_int  <- anova(fit_adj, fit_int)$`Pr(>F)`[2]
+i_name <- "ageOlder Adult:sexMale"
+b_int  <- unname(coef(fit_int)[i_name])
+ci_int <- confint(fit_int)[i_name, ]
+c(interaction = b_int, lower = ci_int[1], upper = ci_int[2], p = p_int)
+```
+
+Sensitivity analysis: does the age effect change when CMV status is added?
+
+```{r cmv}
+fit_cmv <- lm(npx ~ age + sex + cmv + batch, data = dat)
+cbind(estimate = coef(fit_cmv), confint(fit_cmv))[a_name, ]
+```
+
+## 5. Check the assumptions
+
+Linear regression assumes (1) a linear relationship, (2) independent observations, (3) residuals with roughly constant variance and (4) approximately normal residuals. Independence holds because we use one sample per person.
+
+```{r diagnostics, fig.width=8, fig.height=8}
+par(mfrow = c(2, 2))
+plot(fit_adj)
+par(mfrow = c(1, 1))
+
+shapiro.test(residuals(fit_adj))
+which(cooks.distance(fit_adj) > 4 / nrow(dat))   # possibly influential samples
+```
+
+* *Residuals vs fitted* should show no pattern and similar spread (constant variance).
+* *Normal Q-Q* should follow the diagonal. Strong departures at the ends mean heavy tails.
+* A small Shapiro-Wilk p-value means the residuals are not perfectly normal. With n = 96 the t-test is fairly robust to this, but we add a check that does not rely on normality, a bootstrap of the age coefficient:
+
+```{r bootstrap}
+set.seed(2026)
+n_boot   <- 2000
+boot_age <- replicate(n_boot, {
+  idx <- sample(nrow(dat), replace = TRUE)
+  coef(lm(npx ~ age + sex + batch, data = dat[idx, ]))[a_name]
+})
+ci_boot <- quantile(boot_age, c(0.025, 0.975), na.rm = TRUE)
+ci_boot
+```
+
+If the bootstrap interval agrees with the model-based interval (section 4), the conclusion does not depend on the normality assumption.
+
+## 6. Visualisation
+
+```{r plot-data, fig.width=7.5, fig.height=5.5}
+p_data <- ggplot(dat, aes(x = age, y = npx)) +
+  geom_boxplot(outlier.shape = NA, fill = "grey90", width = 0.5) +
+  geom_jitter(aes(colour = sex, shape = batch), width = 0.15, size = 2.2, alpha = 0.85) +
+  scale_colour_manual(values = c(Female = "#CC79A7", Male = "#0072B2")) +
+  labs(x = NULL, y = paste(protein, "(NPX, log2)"), colour = "Sex", shape = "Olink batch",
+       title = paste(protein, "by age group"),
+       subtitle = "Each dot is one person (baseline sample); values are not batch-corrected") +
+  theme_classic(base_size = 12)
+p_data
+ggsave("figures/02_cxcl17_age_boxplot.png", p_data, width = 7.5, height = 5.5, dpi = 300)
+```
+
+The second plot shows the age effect with its 95% confidence interval, before and after adjustment:
+
+```{r plot-effect, fig.width=6, fig.height=4}
+p_eff <- ggplot(cmp, aes(x = model, y = estimate, ymin = lower, ymax = upper)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(size = 0.8) +
+  labs(x = NULL, y = paste("Age effect on", protein, "(log2 NPX, older - young)"),
+       title = paste("Age effect on", protein, "before and after adjustment")) +
+  theme_classic(base_size = 12)
+p_eff
+ggsave("figures/02_age_effect_crude_vs_adjusted.png", p_eff, width = 6, height = 4, dpi = 300)
+```
+
+## 7. Results and interpretation
+
+```{r numbers, include=FALSE}
+f2 <- function(x) formatC(x, digits = 2, format = "f")
+```
+
+* **Samples:** n = `r nrow(dat)` people (one baseline sample each); `r sum(dat$age == "Older Adult")` older and `r sum(dat$age == "Young Adult")` young adults.
+* **Crude age effect:** `r f2(cmp$estimate[1])` log2 NPX (95% CI `r f2(cmp$lower[1])` to `r f2(cmp$upper[1])`).
+* **Adjusted age effect (sex and batch):** `r f2(b_age)` log2 NPX (95% CI `r f2(ci_age[1])` to `r f2(ci_age[2])`), a fold change of `r f2(2^b_age)`; p = `r signif(p_age, 3)`; partial R-squared = `r f2(partial_r2)`. Bootstrap 95% interval: `r f2(ci_boot[1])` to `r f2(ci_boot[2])`.
+* **Age x sex interaction:** `r f2(b_int)` (95% CI `r f2(ci_int[1])` to `r f2(ci_int[2])`), F-test p = `r signif(p_int, 3)`.
+
+**Interpretation.** `r ifelse(p_age < alpha, "At the 5% level we reject H0: after adjusting for sex and batch, mean CXCL17 differs between older and young adults.", "At the 5% level we do not reject H0: after adjusting for sex and batch, the data do not provide sufficient evidence that mean CXCL17 differs between older and young adults.")` The estimated difference is `r f2(b_age)` log2 NPX, which means that CXCL17 is on average a factor `r f2(2^b_age)` `r ifelse(b_age > 0, "higher", "lower")` in older adults. `r ifelse(p_int >= alpha, "The age x sex interaction is not significant, so there is no evidence that the age effect differs between men and women; the difference between age groups can be described by one common effect, independent of sex.", "The age x sex interaction is significant, so the age effect is not the same in men and women and one common effect would hide this difference; report the effect per sex.")`
+
+**Points for the discussion**
+
+* The result is an association in 96 people from two age extremes (young 25-36 y, older 55-65 y). It says nothing about the years in between and it does not show that age causes the difference.
+* Batch and age group are partly confounded. Batch is in the model, but this adjustment relies on both groups being present in every batch; batch 20212223 has only five samples.
+* A non-significant interaction is not proof that the sexes are identical: with about 20 to 28 people per group only a fairly large difference between sexes can be detected. Use the confidence interval of the interaction to show which differences remain compatible with the data.
+* We tested one pre-specified hypothesis for one protein, so no multiple-testing correction is needed here. We did choose CXCL17 because it was the strongest protein in Part 3, so the size of its age effect is not an independent finding: the adjusted estimate here is the same model as the CXCL17 row in Part 3, now examined in detail (assumptions, crude versus adjusted, interaction).
