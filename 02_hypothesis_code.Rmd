@@ -1,0 +1,240 @@
+---
+title: "Part 2 - CXCL17 by age group, independent of sex"
+output:
+  html_document:
+    toc: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 5)
+```
+
+## Research question and hypotheses
+
+**Research question.** Does the mean plasma CXCL17 level differ between older and young adults, independent of biological sex?
+
+* **Outcome:** CXCL17 abundance, NPX (continuous, log2 scale).
+* **Explanatory variables:** age group (binary; Young Adult = reference) and biological sex (binary; Female = reference).
+* **Covariate:** Olink batch (categorical), because batch and age group are partly confounded.
+* **Model:** linear regression, `npx ~ age + sex + batch` (n = 96, one baseline sample per person).
+
+**Hypotheses.**
+
+* H0: after adjusting for sex and batch, the mean CXCL17 level is the same in older and young adults (age coefficient = 0).
+* H1: after adjusting for sex and batch, the mean CXCL17 level differs between older and young adults (age coefficient != 0).
+
+Secondary question: is the age effect the same in both sexes? (age x sex interaction)
+
+## 1. Packages and settings
+
+Load the packages, set the significance level and the protein to analyse, and create folders for the figures and result files.
+
+```{r packages}
+library(tidyverse)
+library(ggrepel)
+
+alpha   <- 0.05
+protein <- "CXCL17"
+
+dir.create("figures", showWarnings = FALSE)
+dir.create("results", showWarnings = FALSE)
+```
+
+## 2. Data
+
+Read the cleaned data (baseline set from the preprocessing), check that the samples in the NPX table and the metadata are in the same order, and build one table `dat` with the outcome (`npx`) and the variables of the model. `relevel` sets the reference group of each factor.
+
+```{r load}
+olink     <- readRDS("data/olink_clean.rds")
+meta_base <- olink$meta_base
+npx_base  <- olink$npx_base
+
+if ("sample_kit_id" %in% names(npx_base)) {
+  stopifnot(identical(as.character(npx_base$sample_kit_id),
+                      as.character(meta_base$sample_kit_id)))
+  npx_mat <- as.matrix(dplyr::select(npx_base, -sample_kit_id))
+} else {
+  npx_mat <- as.matrix(npx_base)
+}
+rownames(npx_mat) <- meta_base$sample_kit_id
+stopifnot(protein %in% colnames(npx_mat), !anyNA(npx_mat))
+
+dat <- tibble(
+  sample = meta_base$sample_kit_id,
+  npx    = as.numeric(npx_mat[, protein]),
+  age    = relevel(factor(meta_base$subject.ageGroup), ref = "Young Adult"),
+  sex    = relevel(factor(meta_base$subject.biologicalSex), ref = "Female"),
+  batch  = droplevels(factor(meta_base$olink_batch_id)),
+  cmv    = relevel(factor(meta_base$cmv_status), ref = "Negative")
+)
+glimpse(dat)
+```
+
+## 3. Checks and descriptives
+
+Check that there are no missing values and how many people are in each age x sex group and each batch. Then show the mean and SD per group and the distribution of CXCL17 as a histogram.
+
+```{r checks}
+colSums(is.na(dat))
+dat %>% count(age, sex)
+table(dat$age, dat$sex, dat$batch)
+
+dat %>%
+  group_by(age, sex) %>%
+  summarise(n = n(), mean = mean(npx), sd = sd(npx), .groups = "drop")
+
+ggplot(dat, aes(npx)) +
+  geom_histogram(bins = 20, fill = "grey60", colour = "white") +
+  labs(x = paste(protein, "(NPX, log2)"), y = "Number of people") +
+  theme_classic(base_size = 12)
+```
+
+## 4. Models
+
+Fit two linear regressions: a crude model with only age group, and the main model adjusted for sex and batch. `summary` gives the coefficients and p-values, `confint` the 95% confidence intervals.
+
+```{r models}
+fit_crude <- lm(npx ~ age, data = dat)
+fit_adj   <- lm(npx ~ age + sex + batch, data = dat)
+
+summary(fit_adj)
+confint(fit_adj)
+```
+
+## 5. Age effect
+
+Take the age coefficient from the main model (estimate, confidence interval, p-value) and test it again with an F-test (`drop1`). The partial R-squared is the share of the remaining variation that age explains. The fold change is 2 to the power of the estimate, because NPX is on a log2 scale.
+
+```{r age-effect}
+a_name <- "ageOlder Adult"
+
+b_age  <- unname(coef(fit_adj)[a_name])
+ci_age <- confint(fit_adj)[a_name, ]
+p_age  <- summary(fit_adj)$coefficients[a_name, "Pr(>|t|)"]
+
+drop1(fit_adj, scope = ~ age, test = "F")
+
+ss <- drop1(fit_adj, scope = ~ age)
+partial_r2 <- ss$`Sum of Sq`[2] / (ss$`Sum of Sq`[2] + ss$RSS[1])
+
+c(estimate = b_age, lower = ci_age[1], upper = ci_age[2],
+  fold_change = 2^b_age, p = p_age, partial_R2 = partial_r2)
+```
+
+## 6. Crude versus adjusted
+
+Put the age effect of both models in one table to see how much sex and batch change it, and save it as a CSV file.
+
+```{r crude-vs-adj}
+cmp <- tibble(
+  model    = c("Crude (age only)", "Adjusted (age + sex + batch)"),
+  estimate = c(coef(fit_crude)[a_name], coef(fit_adj)[a_name]),
+  lower    = c(confint(fit_crude)[a_name, 1], confint(fit_adj)[a_name, 1]),
+  upper    = c(confint(fit_crude)[a_name, 2], confint(fit_adj)[a_name, 2])
+) %>% mutate(fold_change = 2^estimate)
+cmp
+write_csv(cmp, "results/02_age_effect_crude_vs_adjusted.csv")
+```
+
+## 7. Age x sex interaction
+
+Add an age x sex interaction to the model and compare it with the model without interaction (F-test). A non-significant interaction means there is no evidence that the age effect differs between men and women.
+
+```{r interaction}
+fit_int <- lm(npx ~ age * sex + batch, data = dat)
+anova(fit_adj, fit_int)
+
+p_int  <- anova(fit_adj, fit_int)$`Pr(>F)`[2]
+i_name <- "ageOlder Adult:sexMale"
+b_int  <- unname(coef(fit_int)[i_name])
+ci_int <- confint(fit_int)[i_name, ]
+c(interaction = b_int, lower = ci_int[1], upper = ci_int[2], p = p_int)
+```
+
+## 8. Sensitivity analysis (CMV)
+
+Refit the main model with CMV status added, to see whether the age effect changes.
+
+```{r cmv}
+fit_cmv <- lm(npx ~ age + sex + cmv + batch, data = dat)
+cbind(estimate = coef(fit_cmv), confint(fit_cmv))[a_name, ]
+```
+
+## 9. Assumptions
+
+Check the assumptions of the linear model: the four diagnostic plots (residuals vs fitted, Q-Q plot, scale-location, residuals vs leverage), a Shapiro-Wilk test for normal residuals, and Cook's distance to find samples with a large influence (rule of thumb: above 4/n).
+
+```{r diagnostics, fig.width=8, fig.height=8}
+par(mfrow = c(2, 2))
+plot(fit_adj)
+par(mfrow = c(1, 1))
+
+shapiro.test(residuals(fit_adj))
+which(cooks.distance(fit_adj) > 4 / nrow(dat))
+```
+
+## 10. Bootstrap
+
+Draw 2000 random samples of 96 people (with replacement), refit the model each time and keep the age coefficient. The 2.5% and 97.5% quantiles give a confidence interval that does not assume normal residuals. `set.seed` makes the result reproducible.
+
+```{r bootstrap}
+set.seed(2026)
+n_boot   <- 2000
+boot_age <- replicate(n_boot, {
+  idx <- sample(nrow(dat), replace = TRUE)
+  coef(lm(npx ~ age + sex + batch, data = dat[idx, ]))[a_name]
+})
+ci_boot <- quantile(boot_age, c(0.025, 0.975), na.rm = TRUE)
+ci_boot
+```
+
+## 11. Figures
+
+Boxplot of CXCL17 per age group. Each dot is one person, coloured by sex and shaped by batch. The values are not batch-corrected. The figure is saved in the `figures` folder.
+
+```{r plot-data, fig.width=7.5, fig.height=5.5}
+p_data <- ggplot(dat, aes(x = age, y = npx)) +
+  geom_boxplot(outlier.shape = NA, fill = "grey90", width = 0.5) +
+  geom_jitter(aes(colour = sex, shape = batch), width = 0.15, size = 2.2, alpha = 0.85) +
+  scale_colour_manual(values = c(Female = "#CC79A7", Male = "#0072B2")) +
+  labs(x = NULL, y = paste(protein, "(NPX, log2)"), colour = "Sex", shape = "Olink batch",
+       title = paste(protein, "by age group"),
+       subtitle = "Each dot is one person (baseline sample); values are not batch-corrected") +
+  theme_classic(base_size = 12)
+p_data
+ggsave("figures/02_cxcl17_age_boxplot.png", p_data, width = 7.5, height = 5.5, dpi = 300)
+```
+
+Effect plot: the age effect with its 95% confidence interval for the crude and the adjusted model. The dashed line at 0 means "no age effect".
+
+```{r plot-effect, fig.width=6, fig.height=4}
+cmp$model <- factor(cmp$model, levels = c("Crude (age only)", "Adjusted (age + sex + batch)"))
+
+p_eff <- ggplot(cmp, aes(x = model, y = estimate, ymin = lower, ymax = upper)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_pointrange(size = 0.8) +
+  labs(x = NULL, y = paste("Age effect on", protein, "(log2 NPX, older - young)"),
+       title = paste("Age effect on", protein, "before and after adjustment")) +
+  theme_classic(base_size = 12)
+p_eff
+ggsave("figures/02_age_effect_crude_vs_adjusted.png", p_eff, width = 6, height = 4, dpi = 300)
+```
+
+## 12. Key numbers
+
+Print the main results on one screen (rounded to 2 decimals) to copy into the report. This block needs all blocks above to have been run.
+
+```{r summary}
+f2 <- function(x) formatC(x, digits = 2, format = "f")
+
+cat("n =", nrow(dat), "\n",
+    "Crude age effect:", f2(cmp$estimate[cmp$model == "Crude (age only)"]), "\n",
+    "Adjusted age effect:", f2(b_age), "(95% CI", f2(ci_age[1]), "to", f2(ci_age[2]), ")\n",
+    "Fold change:", f2(2^b_age), "\n",
+    "p =", signif(p_age, 3), "\n",
+    "Partial R2 =", f2(partial_r2), "\n",
+    "Bootstrap 95% CI:", f2(ci_boot[1]), "to", f2(ci_boot[2]), "\n",
+    "Interaction age x sex:", f2(b_int), "(p =", signif(p_int, 3), ")\n")
+```
